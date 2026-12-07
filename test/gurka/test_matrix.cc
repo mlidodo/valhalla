@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <numeric>
 
 using namespace valhalla;
@@ -1484,6 +1485,234 @@ TEST(StandAlone, CostMatrixInvariantReverseTree) {
   EXPECT_EQ(exact.matrix().algorithm(), Matrix::TimeDistanceMatrix);
   EXPECT_NEAR(exact.matrix().distances(0), 1900, 10);
   EXPECT_NEAR(bidir.matrix().times(0), exact.matrix().times(0), 5);
+}
+
+TEST(StandAlone, ReverseAutoMatrixPredictedSpeeds) {
+  const std::string ascii_map = R"(
+    A--------1--B--2--C
+  )";
+  const gurka::ways ways = {
+      {"AB", {{"highway", "primary"}, {"maxspeed", "60"}}},
+      {"BC", {{"highway", "primary"}, {"maxspeed", "60"}}},
+  };
+  const auto layout = gurka::detail::map_to_coordinates(ascii_map, 25);
+  const auto map =
+      gurka::buildtiles(layout, ways, {}, {},
+                        VALHALLA_BUILD_DIR "test/data/reverse_auto_matrix_predicted_speeds",
+                        {{"thor.source_to_target_algorithm", "timedistancematrix"},
+                         {"service_limits.max_timedep_distance_matrix", "50000"},
+                         {"mjolnir.timezone", VALHALLA_BUILD_DIR "test/data/tz.sqlite"},
+                         {"mjolnir.shortcuts", "0"}});
+
+  GraphId ab_id;
+  GraphId ba_id;
+  GraphId bc_id;
+  float ab_length;
+  float bc_length;
+  {
+    auto reader = test::make_clean_graphreader(map.config.get_child("mjolnir"));
+    const auto ab = gurka::findEdgeByNodes(*reader, layout, "A", "B");
+    const auto bc = gurka::findEdgeByNodes(*reader, layout, "B", "C");
+    ab_id = std::get<0>(ab);
+    ba_id = std::get<0>(gurka::findEdgeByNodes(*reader, layout, "B", "A"));
+    bc_id = std::get<0>(bc);
+    ab_length = std::get<1>(ab)->length();
+    bc_length = std::get<1>(bc)->length();
+  }
+  // Distinct static speeds identify BA to the profile callback and expose traffic fallback.
+  test::customize_edges(map.config, [&](const GraphId& edgeid, DirectedEdge& edge) {
+    edge.set_speed(edgeid == ba_id ? 20 : 60);
+  });
+
+  for (const bool asymmetric : {false, true}) {
+    SCOPED_TRACE(asymmetric ? "asymmetric predicted speeds" : "symmetric predicted speeds");
+    test::customize_historical_traffic(map.config, [asymmetric](DirectedEdge& edge) {
+      std::array<float, kBucketsPerWeek> historical;
+      historical.fill(asymmetric && edge.speed() == 20 ? 24.f : 36.f);
+      return historical;
+    });
+
+    std::unordered_map<std::string, std::string> options = {
+        {"/costing_options/auto/speed_types/0", "predicted"},
+        {"/date_time/type", "1"},
+        {"/date_time/value", "2021-11-08T08:00"},
+        {"/prioritize_bidirectional", "false"},
+        {"/sources/0/radius", "1"},
+        {"/sources/0/rank_candidates", "false"},
+        {"/targets/0/radius", "1"},
+        {"/targets/0/rank_candidates", "false"},
+    };
+    const auto forward =
+        gurka::do_action(Options::sources_to_targets, map, {"1"}, {"2"}, "auto", options);
+    EXPECT_EQ(forward.matrix().algorithm(), Matrix::TimeDistanceMatrix);
+    ASSERT_EQ(forward.matrix().times_size(), 1);
+    ASSERT_EQ(forward.matrix().costs_size(), 1);
+    EXPECT_FALSE(forward.options().sources(0).date_time().empty());
+
+    float source_fraction = -1.f;
+    float target_fraction = -1.f;
+    for (const auto& edge : forward.options().sources(0).correlation().edges()) {
+      if (edge.graph_id() == ab_id.value) {
+        source_fraction = edge.percent_along();
+      }
+    }
+    for (const auto& edge : forward.options().targets(0).correlation().edges()) {
+      if (edge.graph_id() == bc_id.value) {
+        target_fraction = edge.percent_along();
+      }
+    }
+    ASSERT_GT(source_fraction, 0.f);
+    ASSERT_LT(source_fraction, 1.f);
+    ASSERT_GT(target_fraction, 0.f);
+    ASSERT_LT(target_fraction, 1.f);
+    const float expected_distance = ab_length * (1.f - source_fraction) + bc_length * target_fraction;
+    const float expected_seconds = expected_distance * 3.6f / 36.f;
+    EXPECT_NEAR(forward.matrix().times(0), expected_seconds, 0.1f);
+
+    options["/date_time/type"] = "2";
+    const auto reverse =
+        gurka::do_action(Options::sources_to_targets, map, {"1", "A"}, {"2"}, "auto", options);
+    EXPECT_EQ(reverse.matrix().algorithm(), Matrix::TimeDistanceMatrix);
+    ASSERT_EQ(reverse.matrix().times_size(), 2);
+    ASSERT_EQ(reverse.matrix().costs_size(), 2);
+    ASSERT_EQ(reverse.matrix().distances_size(), 2);
+    EXPECT_FALSE(reverse.options().targets(0).date_time().empty());
+    EXPECT_NEAR(reverse.matrix().distances(0), expected_distance, 1.f);
+    EXPECT_NEAR(reverse.matrix().times(0), expected_seconds, 0.1f);
+    EXPECT_NEAR(reverse.matrix().times(0), forward.matrix().times(0), 0.1f);
+    EXPECT_NEAR(reverse.matrix().costs(0), forward.matrix().costs(0), 0.1f);
+  }
+}
+
+TEST(StandAlone, ReversePedestrianMatrixPartialEdgeGrade) {
+  const std::string ascii_map = R"(
+    A-----------------1-B2C
+                        |
+                        D
+  )";
+  const gurka::ways ways = {
+      {"AB", {{"highway", "residential"}}},
+      {"BC", {{"highway", "residential"}}},
+      {"BD", {{"highway", "residential"}}},
+  };
+  const auto layout = gurka::detail::map_to_coordinates(ascii_map, 5, {-0.00083, 0.125});
+  const auto map =
+      gurka::buildtiles(layout, ways, {}, {},
+                        VALHALLA_BUILD_DIR "test/data/reverse_pedestrian_matrix_partial_grade",
+                        {{"thor.source_to_target_algorithm", "timedistancematrix"},
+                         {"mjolnir.shortcuts", "0"}});
+
+  GraphId downhill_edge;
+  GraphId uphill_edge;
+  {
+    auto reader = test::make_clean_graphreader(map.config.get_child("mjolnir"));
+    downhill_edge = std::get<0>(gurka::findEdgeByNodes(*reader, layout, "A", "B"));
+    uphill_edge = std::get<0>(gurka::findEdgeByNodes(*reader, layout, "B", "A"));
+  }
+  ASSERT_NE(downhill_edge.tile_base(), uphill_edge.tile_base());
+
+  // Inspect float durations without invoking the JSON unsigned-time conversion.
+  const std::unordered_map<std::string, std::string> options = {
+      {"/format", "pbf"},
+      {"/costing_options/pedestrian/walking_speed", "5.33"},
+      {"/prioritize_bidirectional", "false"},
+      {"/sources/0/radius", "1"},
+      {"/sources/0/rank_candidates", "false"},
+      {"/targets/0/radius", "1"},
+      {"/targets/0/rank_candidates", "false"},
+      {"/targets/0/node_snap_tolerance", "0.1"},
+  };
+
+  for (const bool asymmetric : {false, true}) {
+    SCOPED_TRACE(asymmetric ? "opposing grades" : "flat grades");
+    test::customize_edges(map.config, [&](const GraphId& edgeid, DirectedEdge& edge) {
+      edge.set_weighted_grade(6);
+      if (asymmetric && edgeid == downhill_edge) {
+        edge.set_weighted_grade(4);
+      } else if (asymmetric && edgeid == uphill_edge) {
+        edge.set_weighted_grade(8);
+      }
+    });
+
+    // Grade 4 scales walking time by 0.88; 1->B is 10 m and B->2 is 5 m.
+    const float expected_seconds = (10.f * (asymmetric ? 0.88f : 1.f) + 5.f) * 3.6f / 5.33f;
+    const auto forward =
+        gurka::do_action(Options::sources_to_targets, map, {"1"}, {"2"}, "pedestrian", options);
+    EXPECT_EQ(forward.matrix().algorithm(), Matrix::TimeDistanceMatrix);
+    ASSERT_EQ(forward.matrix().times_size(), 1);
+    EXPECT_NEAR(forward.matrix().times(0), expected_seconds, 1.f);
+    EXPECT_NEAR(forward.matrix().distances(0), 15.f, 1.f);
+
+    const auto reverse =
+        gurka::do_action(Options::sources_to_targets, map, {"1", "A"}, {"2"}, "pedestrian", options);
+    EXPECT_EQ(reverse.matrix().algorithm(), Matrix::TimeDistanceMatrix);
+    ASSERT_EQ(reverse.matrix().times_size(), 2);
+    ASSERT_EQ(reverse.matrix().costs_size(), 2);
+    EXPECT_GT(reverse.matrix().times(0), 0.f);
+    EXPECT_GE(reverse.matrix().costs(0), 0.f);
+    EXPECT_NEAR(reverse.matrix().times(0), expected_seconds, 1.f);
+    EXPECT_NEAR(reverse.matrix().times(0), forward.matrix().times(0), 0.1f);
+    EXPECT_NEAR(reverse.matrix().distances(0), 15.f, 1.f);
+  }
+}
+
+TEST(StandAlone, ReversePedestrianMatrixSameEdgeGrade) {
+  const std::string ascii_map = R"(
+    A---1---2---3---B
+  )";
+  const gurka::ways ways = {
+      {"AB", {{"highway", "residential"}}},
+  };
+  const auto layout = gurka::detail::map_to_coordinates(ascii_map, 10);
+  const auto map =
+      gurka::buildtiles(layout, ways, {}, {},
+                        VALHALLA_BUILD_DIR "test/data/reverse_pedestrian_matrix_same_edge_grade",
+                        {{"thor.source_to_target_algorithm", "timedistancematrix"},
+                         {"mjolnir.shortcuts", "0"}});
+
+  GraphId downhill_edge;
+  GraphId uphill_edge;
+  {
+    auto reader = test::make_clean_graphreader(map.config.get_child("mjolnir"));
+    downhill_edge = std::get<0>(gurka::findEdgeByNodes(*reader, layout, "A", "B"));
+    uphill_edge = std::get<0>(gurka::findEdgeByNodes(*reader, layout, "B", "A"));
+  }
+  test::customize_edges(map.config, [&](const GraphId& edgeid, DirectedEdge& edge) {
+    if (edgeid == downhill_edge) {
+      edge.set_weighted_grade(4);
+    } else if (edgeid == uphill_edge) {
+      edge.set_weighted_grade(8);
+    }
+  });
+
+  const auto result =
+      gurka::do_action(Options::sources_to_targets, map, {"1", "3"}, {"2"}, "pedestrian",
+                       {{"/format", "pbf"},
+                        {"/costing_options/pedestrian/walking_speed", "5.33"},
+                        {"/costing_options/pedestrian/use_hills", "0.5"},
+                        {"/costing_options/pedestrian/use_lit", "0"},
+                        {"/prioritize_bidirectional", "false"},
+                        {"/sources/0/radius", "1"},
+                        {"/sources/0/rank_candidates", "false"},
+                        {"/sources/1/radius", "1"},
+                        {"/sources/1/rank_candidates", "false"},
+                        {"/targets/0/radius", "1"},
+                        {"/targets/0/rank_candidates", "false"}});
+  EXPECT_EQ(result.matrix().algorithm(), Matrix::TimeDistanceMatrix);
+  ASSERT_EQ(result.matrix().times_size(), 2);
+  ASSERT_EQ(result.matrix().costs_size(), 2);
+  ASSERT_EQ(result.matrix().distances_size(), 2);
+
+  // Initial reverse labels retain their stored edge's grade when subtracting the remainder.
+  const std::array<float, 2> speed_factors = {1.20f, 0.88f};
+  for (int i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i == 0 ? "1->2, BA initial label" : "3->2, AB initial label");
+    const float expected_seconds = 40.f * 3.6f / 5.33f * speed_factors[i];
+    const float expected_cost = expected_seconds * (1.f + 0.5f * 0.1f);
+    EXPECT_NEAR(result.matrix().distances(i), 40.f, 1.f);
+    EXPECT_NEAR(result.matrix().times(i), expected_seconds, 0.5f);
+    EXPECT_NEAR(result.matrix().costs(i), expected_cost, 0.5f);
+  }
 }
 
 TEST(StandAlone, MaxDistanceCutoff) {

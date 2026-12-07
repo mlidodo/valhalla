@@ -523,16 +523,22 @@ bool TimeDistanceMatrix::UpdateDestinations(
     float remainder = dest_edge->second;
     auto opp_edge_id = reader.GetOpposingEdgeId(pred.edgeid());
     auto opp_tile = reader.GetGraphTile(opp_edge_id);
-    auto begin_node = reader.GetBeginNodeId(edge, opp_tile);
-    uint64_t timezone_index = opp_tile->node(begin_node)->timezone();
+    auto begin_node_tile = tile;
+    auto begin_node = reader.GetBeginNodeId(edge, begin_node_tile);
+    uint64_t timezone_index = begin_node_tile->node(begin_node)->timezone();
 
     auto secs =
         pred.predecessor() == kInvalidLabel ? 0.f : edgelabels_[pred.predecessor()].cost().secs;
     auto offset_time =
         FORWARD ? time_info.forward(secs, timezone_index) : time_info.reverse(secs, timezone_index);
-    Cost newcost =
-        pred.cost() -
-        (costing_->EdgeCost(edge, pred.edgeid(), tile, offset_time, flow_sources) * remainder);
+    // Expanded reverse labels contain the opposing edge's cost; initial labels do not.
+    const bool use_opposing_edge = !FORWARD && pred.predecessor() != kInvalidLabel;
+    const auto cost_edge_id = use_opposing_edge ? opp_edge_id : pred.edgeid();
+    const auto& cost_tile = use_opposing_edge ? opp_tile : tile;
+    const auto* cost_edge = use_opposing_edge ? cost_tile->directededge(cost_edge_id) : edge;
+    Cost newcost = pred.cost() - (costing_->EdgeCost(cost_edge, cost_edge_id, cost_tile, offset_time,
+                                                     flow_sources) *
+                                  remainder);
     if (newcost.cost < dest.best_cost.cost) {
       dest.best_cost = newcost;
       dest.distance = pred.path_distance() - (edge->length() * remainder);
